@@ -1211,6 +1211,7 @@ const formFields=['#eSource','#eActivity','#eStake','#eProject','#eHours','#eDoc
 function reportPeriod(){ return {p_employee:Number($('#ePerson').value)||null,p_year:Number($('#eYear').value),p_month:Number($('#eMonth').value)}; }
 const deadlineDateFormat=new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Tehran'});
 let deadlineStatus=null,deadlineRequest=0,deadlineSaving=false,reportSubmitReady=false;
+let deadlineOverride=null,overrideSaving=false;
 function deadlinePeriod(){
   const {p_year,p_month}=reportPeriod();
   return {p_year,p_month};
@@ -1233,7 +1234,7 @@ function tehranDeadlineInput(date,time){
 
 function applyReportDeadline(data,key,fillAdmin){
   deadlineStatus={key,cutoff:data.deadline_at?Date.parse(data.deadline_at):null,
-    server:Date.parse(data.server_now),received:performance.now()};
+    server:Date.parse(data.server_now),received:performance.now(),overrideOpen:data.override_open===true};
   if(fillAdmin&&state.role==='admin'){
     const [day,time]=data.tehran_local?.split('T')||[];
     $('#deadlineDate').value=day?persianParts(day).map(p=>String(p).padStart(2,'0')).join('/'):'';
@@ -1247,15 +1248,21 @@ function renderReportDeadline(){
   if(state.tab!=='form'||!['admin','expert'].includes(state.role)) return;
   const matching=deadlineStatus?.key===deadlinePeriodKey()?deadlineStatus:null;
   const remaining=matching?.cutoff==null?null:matching.cutoff-matching.server-(performance.now()-matching.received);
-  const expired=remaining!==null&&remaining<=0;
+  const expired=remaining!==null&&remaining<=0&&!(state.role==='expert'&&matching.overrideOpen);
   const summary=$('#deadlineSummary'), timer=$('#deadlineCountdown');
   const message=matching?.error?'دریافت مهلت ممکن نشد. دوباره تلاش می‌شود.':
     !matching?'در حال دریافت مهلت…':
+    state.role==='expert'&&matching.overrideOpen?'ارسال نهایی برای این گزارش مجاز است.':
     remaining===null?'برای این دوره مهلتی تعیین نشده است.':
     `${expired?'مهلت به پایان رسیده است':'پایان مهلت'} · ${deadlineDateFormat.format(matching.cutoff)} به وقت تهران`;
   if(summary.textContent!==message) summary.textContent=message;
   $('#reportDeadline').dataset.expired=String(expired);
-  timer.hidden=remaining===null||expired;
+  timer.hidden=remaining===null||remaining<=0;
+  const override=$('#deadlineOverride');
+  const current=deadlineOverride?.key===deadlinePeriodKey()&&deadlineOverride?.employee===reportPeriod().p_employee?deadlineOverride:null;
+  override.hidden=state.role!=='admin'||!current||(remaining===null&&!current.open);
+  override.disabled=overrideSaving||deadlineSaving||reportBusy;
+  if(current) override.textContent=current.open?'لغو مجوز ارسال این کارشناس':'بازکردن مهلت برای این کارشناس';
   if(!timer.hidden){
     const seconds=Math.ceil(remaining/1000);
     const values=[Math.floor(seconds/86400),Math.floor(seconds/3600)%24,Math.floor(seconds/60)%60,seconds%60];
@@ -1267,6 +1274,7 @@ function renderReportDeadline(){
 async function loadReportDeadline(fillAdmin=false){
   if(state.tab!=='form'||!['admin','expert'].includes(state.role)) return;
   const period=deadlinePeriod(), key=deadlinePeriodKey(period), scope=state.demoScope;
+  const employee=reportPeriod().p_employee;
   if(deadlineStatus?.key!==key){
     deadlineStatus=null;
     if(state.role==='admin'){
@@ -1277,13 +1285,21 @@ async function loadReportDeadline(fillAdmin=false){
     }
   }
   const request=++deadlineRequest;
-  const stillCurrent=()=>scope===state.demoScope&&request===deadlineRequest&&key===deadlinePeriodKey();
+  const stillCurrent=()=>scope===state.demoScope&&request===deadlineRequest&&key===deadlinePeriodKey()&&employee===reportPeriod().p_employee;
   $('#deadlineForm').hidden=state.role!=='admin';
   $('#deadlineSave').disabled=state.role!=='admin'||deadlineSaving||deadlineStatus?.key!==key;
   renderReportDeadline();
   try{
-    const data=await rpc('kpi_report_deadline',period);
-    if(stillCurrent()) applyReportDeadline(data,key,fillAdmin);
+    const [data,open]=await Promise.all([
+      rpc('kpi_report_deadline',period),
+      state.role==='admin'&&employee
+        ?rpc('kpi_report_deadline_override',{...period,p_employee:employee,p_open:null}).catch(()=>null)
+        :null
+    ]);
+    if(stillCurrent()){
+      deadlineOverride=typeof open==='boolean'?{key,employee,open}:null;
+      applyReportDeadline(data,key,fillAdmin);
+    }
   }catch(e){
     if(stillCurrent()){
       deadlineStatus={key,error:true};
@@ -1292,6 +1308,30 @@ async function loadReportDeadline(fillAdmin=false){
     }
   }finally{
     if(stillCurrent()) $('#deadlineSave').disabled=deadlineSaving||Boolean(deadlineStatus?.error);
+  }
+}
+
+async function toggleDeadlineOverride(){
+  const current=deadlineOverride;
+  const period=reportPeriod();
+  if(state.role!=='admin'||overrideSaving||!current||current.employee!==period.p_employee||current.key!==deadlinePeriodKey(period)) return;
+  const scope=state.demoScope;
+  const stillCurrent=()=>scope===state.demoScope&&period.p_employee===reportPeriod().p_employee&&current.key===deadlinePeriodKey();
+  overrideSaving=true;
+  renderReportDeadline();
+  const feedback=$('#deadlineFeedback');
+  try{
+    const open=await rpc('kpi_report_deadline_override',{...period,p_open:!current.open});
+    if(stillCurrent()){
+      deadlineOverride={...current,open};
+      feedback.className='msg ok';
+      feedback.textContent=open?'مهلت برای کارشناس انتخاب‌شده باز شد.':'مجوز ارسال پس از مهلت لغو شد.';
+    }
+  }catch(e){
+    if(stillCurrent()){feedback.className='msg err';feedback.textContent=e.message;}
+  }finally{
+    overrideSaving=false;
+    renderReportDeadline();
   }
 }
 
@@ -1435,10 +1475,10 @@ function renderMyRows(){
   if(!['admin','expert'].includes(state.role)) return;
   const {p_employee:eid,p_year:y,p_month:m}=reportPeriod();
   const status=state.submissions.find(s=>s.employee_id===eid&&s.period_year===y&&s.period_month===m)?.status;
-  const locked=status==='submitted';
+  const locked=status==='submitted'||status==='pending_review';
   const editable=Boolean(eid)&&!locked&&!reportBusy;
   const rows=state.logs.filter(l=>l.employee?.id===eid&&l.period_year===y&&l.period_month===m);
-  $('#reportState').textContent=!eid?'ابتدا کارشناس را انتخاب کنید.':locked?'ارسال نهایی شده؛ گزارش قفل است.':status==='draft'?'پیش‌نویس؛ هنوز ارسال نهایی نشده است.':'هنوز گزارشی برای این ماه ارسال نشده است.';
+  $('#reportState').textContent=!eid?'ابتدا کارشناس را انتخاب کنید.':status==='pending_review'?'در انتظار بررسی؛ گزارش قفل است.':locked?'ارسال نهایی شده؛ گزارش قفل است.':status==='draft'?'پیش‌نویس؛ هنوز ارسال نهایی نشده است.':'هنوز گزارشی برای این ماه ارسال نشده است.';
   for(const s of formFields) $(s).disabled=!editable;
   $('#eYear').disabled=$('#eMonth').disabled=reportBusy;
   $('#ePerson').disabled=state.role==='expert'||reportBusy;
@@ -1884,11 +1924,12 @@ document.addEventListener('DOMContentLoaded', ()=>{
   $('#eDocs').onchange=applySuggestedHours;
   for(const sel of ['#ePerson','#eYear','#eMonth']) $(sel).onchange=()=>{
     clearEntry(); reportMsg(''); renderMyRows();
-    if(sel!=='#ePerson') loadReportDeadline(true);
+    loadReportDeadline(sel!=='#ePerson');
   };
   $('#downloadMonthlyBackup').onclick=()=>downloadMonthlyBackup('json');
   $('#downloadMonthlyBackupWord').onclick=()=>downloadMonthlyBackup('docx');
   $('#deadlineForm').onsubmit=e=>{e.preventDefault();saveReportDeadline();};
+  $('#deadlineOverride').onclick=toggleDeadlineOverride;
   $('#deadlineClear').onclick=()=>{if(confirm('مهلت ارسال نهایی این دوره برداشته شود؟')) saveReportDeadline(true);};
   setInterval(renderReportDeadline,1000);
   setInterval(()=>{if(state.role==='expert'&&state.tab==='form') loadReportDeadline();},30000);
