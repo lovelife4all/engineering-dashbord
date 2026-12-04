@@ -155,7 +155,7 @@ async function loadAll(){
     fillSelect('#ePerson',[...(role==='admin'?[{v:'',t:'انتخاب کارشناس'}]:[]),...personnel.filter(p=>p.active).map(p=>({v:p.id,t:`${p.name_en} (${p.employee_no}) — ${p.department.name_fa}`}))],person);
     $('#ePerson').disabled=role==='expert';
     fillSelect('#eStake',[{v:'',t:'—'},...stakeholders.filter(s=>s.active!==false).map(s=>({v:s.id,t:s.name_fa}))],initial?'':$('#eStake').value);
-    fillSelect('#eProject',[{v:'',t:'—'},...projects.map(p=>({v:p.id,t:p.name_fa}))],initial?'':$('#eProject').value);
+    fillReportProjects(initial?'':$('#eProject').value);
     if(initial) fillReportSources();
     refreshActivities();
   }
@@ -183,6 +183,24 @@ function personSearchKey(value){
 function matchingPersonOptions(people,query){
   const terms=personSearchKey(query).split(/\s+/).filter(Boolean);
   return people.filter(option=>terms.every(term=>option.key.includes(term)));
+}
+
+function fillReportProjects(selected=$('#eProject').value){
+  const query=$('#eProjectSearch').value;
+  const projects=state.projects.filter(project=>project.active!==false);
+  const other=projects.find(project=>personSearchKey(project.name_fa)==='سایر موارد');
+  const named=projects.filter(project=>project!==other);
+  const matches=matchingPersonOptions(named.map(project=>({
+    project,key:personSearchKey(project.name_fa)
+  })),query).map(option=>option.project);
+  const hasMatches=matches.length>0;
+  const current=state.projects.find(project=>String(project.id)===String(selected));
+  if(current&&current!==other&&!matches.includes(current))matches.unshift(current);
+  const label=projects.length?'انتخاب پروژه':'فهرست پروژه‌ها در دسترس نیست';
+  fillSelect('#eProject',[{v:'',t:label},...matches.map(p=>({v:p.id,t:p.name_fa})),
+    ...(other?[{v:other.id,t:other.name_fa}]:[])],current?selected:'');
+  $('#eProjectSearchStatus').textContent=personSearchKey(query)&&!hasMatches
+    ?'پروژه‌ای با این نام پیدا نشد.':'';
 }
 
 function closePersonFilter(){
@@ -1207,7 +1225,7 @@ function j2g_exact(Jy,Jm,Jd){
 }
 
 let editing=null, reportBusy=false;
-const formFields=['#eSource','#eActivity','#eStake','#eProject','#eHours','#eDocs','#eDay','#eMon','#eYearD','#eNotes'];
+const formFields=['#eSource','#eActivity','#eStake','#eProjectSearch','#eProject','#eHours','#eDocs','#eDay','#eMon','#eYearD','#eNotes'];
 function reportPeriod(){ return {p_employee:Number($('#ePerson').value)||null,p_year:Number($('#eYear').value),p_month:Number($('#eMonth').value)}; }
 const deadlineDateFormat=new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Tehran'});
 let deadlineStatus=null,deadlineRequest=0,deadlineSaving=false,reportSubmitReady=false;
@@ -1411,7 +1429,8 @@ async function downloadMonthlyBackup(format){
 
 function clearEntry(){
   editing=null;
-  for(const s of ['#eHours','#eDocs','#eDay','#eMon','#eYearD','#eNotes','#eStake','#eProject']) $(s).value='';
+  for(const s of ['#eHours','#eDocs','#eDay','#eMon','#eYearD','#eNotes','#eStake','#eProjectSearch']) $(s).value='';
+  fillReportProjects('');
   fillReportSources(); refreshActivities();
 }
 function reportMsg(text,error=false){ const el=$('#eMsg'); el.className='msg '+(error?'err':'ok'); el.textContent=text; }
@@ -1439,6 +1458,11 @@ async function submitLog(){
     if(!source||(state.role==='expert'&&editing===null&&HIDDEN_EXPERT_SOURCES.has(source))) throw new Error('منبع ثبت را انتخاب کنید.');
     if(!reportPeriod().p_employee || !aid) throw new Error('کارشناس و فعالیت را انتخاب کنید.');
     if(!Number.isFinite(hours)||hours<0||!Number.isInteger(docs)||docs<0||(hours===0&&docs===0)) throw new Error('نفرساعت یا تعداد معتبر وارد کنید.');
+    const projectId=Number($('#eProject').value);
+    if(!Number.isInteger(projectId)||projectId<=0){
+      $('#eProject').focus();
+      throw new Error('پروژه را انتخاب کنید. برای فعالیت بدون پروژه می‌توانید «سایر موارد» را انتخاب کنید.');
+    }
     const d=+$('#eDay').value, mo=+$('#eMon').value, yy=+$('#eYearD').value;
     if((d||mo||yy)&&(![d,mo,yy].every(Number.isInteger)||d<1||d>31||mo<1||mo>12||yy<1300||yy>1500)) throw new Error('تاریخ نامه را کامل و معتبر وارد کنید.');
     let date=null;
@@ -1448,7 +1472,7 @@ async function submitLog(){
       if(yd!==yy||md!==mo||dd!==d) throw new Error('تاریخ نامه معتبر نیست.');
     }
     await reviewAndSave({activity_id:aid,source,
-      stakeholder_id:Number($('#eStake').value)||null,project_id:Number($('#eProject').value)||null,
+      stakeholder_id:Number($('#eStake').value)||null,project_id:projectId,
       hours,doc_count:docs,letter_date:date,notes:$('#eNotes').value||null});
   }catch(e){ reportMsg(e.message,true); }
 }
@@ -1920,6 +1944,7 @@ document.addEventListener('DOMContentLoaded', ()=>{
   setupPersonFilter();
   $('#fReset').onclick=()=>{ state.dept=''; state.person=''; syncFilters(); render(); };
   $('#eSource').onchange=refreshActivities;
+  $('#eProjectSearch').oninput=()=>fillReportProjects();
   $('#eActivity').onchange=updateHint;
   $('#eDocs').onchange=applySuggestedHours;
   for(const sel of ['#ePerson','#eYear','#eMonth']) $(sel).onchange=()=>{
